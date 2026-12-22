@@ -506,8 +506,8 @@ func multipartWasmFile(r *http.Request) (io.Reader, error) {
 
 func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 	var req sourceRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	sourceURL := strings.TrimSpace(req.SourceURL)
@@ -542,8 +542,8 @@ func (s *Server) updateContractSource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setContractTags(w http.ResponseWriter, r *http.Request) {
 	var req tagsRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Tags == nil {
@@ -604,8 +604,8 @@ func (s *Server) getKeys(w http.ResponseWriter, _ *http.Request) {
 // authenticates the caller, because the signature is the authentication.
 func (s *Server) verifyPublisher(w http.ResponseWriter, r *http.Request) {
 	var req verifyRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Claim.ContractID != chi.URLParam(r, "id") {
@@ -640,8 +640,8 @@ type deprecationRequest struct {
 // same shape the source endpoint answers with.
 func (s *Server) setContractDeprecation(w http.ResponseWriter, r *http.Request) {
 	var req deprecationRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	network, err := s.network(r)
@@ -945,32 +945,49 @@ var compressibleTypes = []string{
 // API responses are bounded and already materialised in memory, so the delay
 // is not visible; the win is that a small response never carries a
 // Content-Encoding it did not need.
+//
+// Every response of a compressible type carries Vary: Accept-Encoding, gzipped
+// or not, because whether it is gzipped depends on that request header. A
+// shared cache that stored a plain copy without it could otherwise hand that
+// copy to a client that asked for gzip, and the other way round.
 func compressResponses(types ...string) func(http.Handler) http.Handler {
 	compressor := middleware.NewCompressor(5, types...)
 	compressible := make(map[string]struct{}, len(types))
 	for _, contentType := range types {
 		compressible[contentType] = struct{}{}
 	}
+	isCompressible := func(h http.Header) bool {
+		contentType, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+		_, ok := compressible[strings.TrimSpace(contentType)]
+		return ok
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !acceptsGzip(r.Header.Get("Accept-Encoding")) ||
-				strings.HasSuffix(r.URL.Path, "/upgrades/stream") {
+			if strings.HasSuffix(r.URL.Path, "/upgrades/stream") {
 				next.ServeHTTP(w, r)
+				return
+			}
+			if !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+				next.ServeHTTP(&varyWriter{ResponseWriter: w, compressible: isCompressible}, r)
 				return
 			}
 
 			buffer := newResponseBuffer()
 			next.ServeHTTP(buffer, r)
 
-			contentType, _, _ := strings.Cut(buffer.Header().Get("Content-Type"), ";")
-			_, allowed := compressible[contentType]
+			allowed := isCompressible(buffer.Header())
 			if buffer.body.Len() < minCompressBytes || !allowed ||
 				buffer.Header().Get("Content-Encoding") != "" {
-				buffer.writeTo(w)
+				if allowed {
+					buffer.writeToVaryingOnEncoding(w)
+				} else {
+					buffer.writeTo(w)
+				}
 				return
 			}
 
+			// chi's compressor adds Vary itself when it encodes.
 			compressor.Handler(http.HandlerFunc(func(cw http.ResponseWriter, _ *http.Request) {
 				copyHeader(cw.Header(), buffer.Header())
 				cw.WriteHeader(buffer.status)
@@ -980,8 +997,53 @@ func compressResponses(types ...string) func(http.Handler) http.Handler {
 	}
 }
 
+// addVaryAcceptEncoding adds Accept-Encoding to the Vary header unless it is
+// already listed there.
+func addVaryAcceptEncoding(h http.Header) {
+	for _, value := range h.Values("Vary") {
+		for _, field := range strings.Split(value, ",") {
+			field = strings.TrimSpace(field)
+			if field == "*" || strings.EqualFold(field, "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
+// varyWriter passes a response through untouched, except that a response of
+// a compressible type gets Vary: Accept-Encoding when its header is written.
+// It is used for clients that did not accept gzip, whose responses are not
+// buffered.
+type varyWriter struct {
+	http.ResponseWriter
+	compressible func(http.Header) bool
+	wroteHeader  bool
+}
+
+func (v *varyWriter) WriteHeader(status int) {
+	if !v.wroteHeader {
+		v.wroteHeader = true
+		if v.compressible(v.Header()) {
+			addVaryAcceptEncoding(v.Header())
+		}
+	}
+	v.ResponseWriter.WriteHeader(status)
+}
+
+func (v *varyWriter) Write(p []byte) (int, error) {
+	if !v.wroteHeader {
+		v.WriteHeader(http.StatusOK)
+	}
+	return v.ResponseWriter.Write(p)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer, so
+// flushing and deadlines keep working behind this wrapper.
+func (v *varyWriter) Unwrap() http.ResponseWriter { return v.ResponseWriter }
+
 // acceptsGzip reports whether the header allows gzip, honouring an explicit
-// q=0 refusal.
+// refusal: a q-value of zero in any of its spellings (0, 0.0, 0.000).
 func acceptsGzip(header string) bool {
 	for _, part := range strings.Split(header, ",") {
 		fields := strings.Split(part, ";")
@@ -990,8 +1052,10 @@ func acceptsGzip(header string) bool {
 		}
 		for _, parameter := range fields[1:] {
 			name, value, ok := strings.Cut(parameter, "=")
-			if ok && strings.EqualFold(strings.TrimSpace(name), "q") &&
-				strings.TrimSpace(value) == "0" {
+			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") {
+				continue
+			}
+			if q, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil && q <= 0 {
 				return false
 			}
 		}
@@ -1035,6 +1099,16 @@ func (b *responseBuffer) Write(p []byte) (int, error) {
 
 func (b *responseBuffer) writeTo(w http.ResponseWriter) {
 	copyHeader(w.Header(), b.header)
+	w.WriteHeader(b.status)
+	_, _ = w.Write(b.body.Bytes())
+}
+
+// writeToVaryingOnEncoding is writeTo, adding Accept-Encoding to Vary after
+// the copy, so a Vary that middleware further out already set on w (CORS's
+// Origin) is added to, not replaced.
+func (b *responseBuffer) writeToVaryingOnEncoding(w http.ResponseWriter) {
+	copyHeader(w.Header(), b.header)
+	addVaryAcceptEncoding(w.Header())
 	w.WriteHeader(b.status)
 	_, _ = w.Write(b.body.Bytes())
 }
@@ -1521,8 +1595,8 @@ func (s *Server) listVersions(w http.ResponseWriter, r *http.Request) {
 // registerContract serves POST /api/contracts.
 func (s *Server) registerContract(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -1572,8 +1646,8 @@ func (s *Server) registerContract(w http.ResponseWriter, r *http.Request) {
 // shape the source and deprecation endpoints answer with.
 func (s *Server) renameContract(w http.ResponseWriter, r *http.Request) {
 	var req renameRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Name == nil {
@@ -1598,8 +1672,8 @@ func (s *Server) renameContract(w http.ResponseWriter, r *http.Request) {
 // a result of its own.
 func (s *Server) batchRegisterContracts(w http.ResponseWriter, r *http.Request) {
 	var req batchRegisterRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if len(req.ContractIDs) == 0 {
@@ -1726,8 +1800,8 @@ type subscriptionListResponse struct {
 // to sign deliveries.
 func (s *Server) subscribeContract(w http.ResponseWriter, r *http.Request) {
 	var req subscribeRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	req.ContractIDs = normalizeContractIDs(req.ContractIDs)

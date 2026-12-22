@@ -675,13 +675,15 @@ $ curl -sS "$BASE/api/contracts/CDZZZPYQALFRBQAZD5KCW2SZK4ZF455PJVD7H53AGHXTWAJO
 |---|---|
 | **400** | Malformed JSON, an unknown field, a missing `contract_id`, an invalid contract ID, or an invalid WASM hash. |
 | **404** | No such contract, version, function or catalogued WASM. |
+| **413** | A JSON request body over 64 KiB, or a `/api/decode` upload over its limit. The error states the limit. |
 | **422** | The contract exists but its interface cannot be served or generated: a Stellar asset contract, a module without `contractspecv0`, one over the decode limits, or a spec the TypeScript generator cannot express. |
 | **503** | The registry is at its registration limit, or `RPC_URL` serves a different network than `NETWORK_PASSPHRASE`. A busy response carries `Retry-After` in seconds. |
 | **500** | An unexpected server fault. The body is deliberately the generic `{"error":"internal error"}`. |
 
 Paging uses `limit` (default 50, maximum 200) and `offset`. Values that cannot
 be parsed fall back to the defaults rather than failing the request. Request
-bodies are limited to 64 KiB; a batch is limited to 20 contract IDs.
+bodies are limited to 64 KiB, and a larger one is answered 413; a batch is
+limited to 20 contract IDs.
 
 On `/api/contracts`, page with `cursor` in preference to `offset`, which is
 deprecated there. For example, take `next` from one page and pass it back
