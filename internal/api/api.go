@@ -2012,9 +2012,8 @@ func validateSubscription(req subscribeRequest) error {
 			return err
 		}
 	}
-	u, err := url.Parse(req.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return errors.New("url must be an absolute http or https URL")
+	if err := refresher.ValidateWebhookURL(req.URL); err != nil {
+		return err
 	}
 	return nil
 }

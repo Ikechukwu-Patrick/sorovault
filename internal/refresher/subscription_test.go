@@ -39,7 +39,7 @@ func TestSweepDeliversToSubscriptions(t *testing.T) {
 	f.fake.Upgrade(id, moduleWith(t, "v2"))
 	f.clock.Advance(interval + time.Minute)
 
-	sum, err := f.refresher(t).Sweep(ctx)
+	sum, err := f.refresherWithSubscriptionClient(t, &http.Client{Timeout: refresher.DefaultWebhookTimeout}).Sweep(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, 1, sum.Changed)
 
@@ -72,7 +72,7 @@ func TestInactiveSubscriptionsAreNotNotified(t *testing.T) {
 	f.fake.Upgrade(id, moduleWith(t, "v2"))
 	f.clock.Advance(interval + time.Minute)
 
-	_, err = f.refresher(t).Sweep(ctx)
+	_, err = f.refresherWithSubscriptionClient(t, &http.Client{Timeout: refresher.DefaultWebhookTimeout}).Sweep(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, rec.all())
 }
@@ -94,7 +94,7 @@ func TestGoneSubscriptionIsMarkedInactive(t *testing.T) {
 
 	f.fake.Upgrade(id, moduleWith(t, "v2"))
 	f.clock.Advance(interval + time.Minute)
-	_, err = f.refresher(t).Sweep(ctx)
+	_, err = f.refresherWithSubscriptionClient(t, &http.Client{Timeout: refresher.DefaultWebhookTimeout}).Sweep(ctx)
 	require.NoError(t, err)
 	assert.Len(t, rec.all(), 1, "410 is not retried")
 
@@ -131,7 +131,7 @@ func TestSubscriptionDeliveryRetriesWithTheBody(t *testing.T) {
 
 	f.fake.Upgrade(id, moduleWith(t, "v2"))
 	f.clock.Advance(interval + time.Minute)
-	_, err = f.refresher(t).Sweep(ctx)
+	_, err = f.refresherWithSubscriptionClient(t, &http.Client{Timeout: refresher.DefaultWebhookTimeout}).Sweep(ctx)
 	require.NoError(t, err)
 
 	mu.Lock()
